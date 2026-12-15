@@ -70,4 +70,4 @@ After the first setup you can start it with `run_from_source.bat`. To build your
 
 # Credits and license
 
-CHIRP is written and maintained by the [CHIRP project](https://github.com/kk7ds/chirp) and its contributors. This fork is by Meanderpaul_gaming and uses the same GPL-3.0 license, found in [COPYING](COPYING).
+CHIRP is written and maintained by the [CHIRP project](https://github.com/kk7ds/chirp) and its contributors. This fork is by Meanderpaul and uses the same GPL-3.0 license, found in [COPYING](COPYING).
