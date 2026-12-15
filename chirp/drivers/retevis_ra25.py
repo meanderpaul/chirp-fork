@@ -592,8 +592,11 @@ class RA25UVRadio(chirp_common.CloneModeRadio, chirp_common.ExperimentalRadio):
         mem.offset = int(_mem.tx_offset) * 10
         mem.tuning_step = self.VALID_TUNING_STEPS[_mem.step]
 
-        if not self.is_tx_allowed(mem.freq):
-            _mem.tx_off = 1
+        # Do not modify the memory map here: get_memory() runs whenever a
+        # row is displayed, and forcing tx_off on out-of-band entries (like
+        # the factory VFOs of a GMRS-mode DB20-G) changes the image without
+        # any user edit, which the radio firmware rejects ("ERROR!").
+        # set_memory() still enforces this when a channel is actually edited.
 
         mem.extra = RadioSettingGroup("Extra", "extra")
 

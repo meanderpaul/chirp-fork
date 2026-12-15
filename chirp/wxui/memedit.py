@@ -37,7 +37,10 @@ from chirp import settings
 from chirp.wxui import config
 from chirp.wxui import common
 from chirp.wxui import developer
+from chirp.wxui import library
+from chirp.wxui import memcards
 from chirp.wxui import memquery
+from chirp.wxui import theme
 
 _ = wx.GetTranslation
 LOG = logging.getLogger(__name__)
@@ -930,6 +933,55 @@ def undoable(name):
     return _inner
 
 
+class Toast(wx.Panel):
+    """A short-lived bar saying what just changed, with an Undo button"""
+    themed = True
+
+    def __init__(self, memedit):
+        super().__init__(memedit)
+        self._memedit = memedit
+        self._action = None
+        sizer = wx.BoxSizer(wx.HORIZONTAL)
+        self.SetSizer(sizer)
+        self._text = wx.StaticText(self, label='')
+        sizer.Add(self._text, 1, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, 14)
+        self._undo = theme.PillButton(self, _('Undo'), kind='secondary',
+                                      padding=(14, 4))
+        self._undo.Bind(wx.EVT_BUTTON, self._do_undo)
+        sizer.Add(self._undo, 0, wx.ALL, 6)
+        close = theme.PillButton(self, '\u00d7', kind='ghost', padding=(8, 2))
+        close.Bind(wx.EVT_BUTTON, lambda e: self.dismiss())
+        sizer.Add(close, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+        self._timer = wx.Timer(self)
+        self.Bind(wx.EVT_TIMER, lambda e: self.dismiss(), self._timer)
+        self.apply_theme(theme.palette())
+
+    def apply_theme(self, pal):
+        self.SetBackgroundColour(pal['accent_soft'])
+        self._text.SetBackgroundColour(pal['accent_soft'])
+        self._text.SetForegroundColour(pal['text'])
+        self.Refresh()
+
+    def show(self, message, action):
+        self._action = action
+        self._text.SetLabel(message)
+        self.Show()
+        self._memedit.Layout()
+        self._timer.StartOnce(9000)
+
+    def dismiss(self):
+        self._timer.Stop()
+        self.Hide()
+        self._memedit.Layout()
+
+    def _do_undo(self, event):
+        # Only undo if nothing else has been done since
+        queue = self._memedit._undo_queue
+        if queue and queue[0] is self._action:
+            self._memedit._undo(event)
+        self.dismiss()
+
+
 class ChirpMemEdit(common.ChirpEditor, common.ChirpSyncEditor):
     def __init__(self, radio, *a, **k):
         super(ChirpMemEdit, self).__init__(*a, **k)
@@ -971,18 +1023,78 @@ class ChirpMemEdit(common.ChirpEditor, common.ChirpSyncEditor):
         self._grid.SetFocus()
         self._default_cell_bg_color = self._grid.GetCellBackgroundColour(0, 0)
 
+        self._pal = theme.palette()
+        self._count_pending = False
+
         sizer = wx.BoxSizer(wx.VERTICAL)
+        self._header = wx.Panel(self)
+        header_sizer = wx.BoxSizer(wx.HORIZONTAL)
+        self._header.SetSizer(header_sizer)
+
+        titles = wx.BoxSizer(wx.VERTICAL)
+        title = ('%s %s %s' % (radio.VENDOR, radio.MODEL,
+                               radio.VARIANT or '')).strip()
+        self._title = wx.StaticText(self._header, label=title)
+        self._title.SetFont(theme.ui_font(self, delta=4, bold=True))
+        self._subtitle = wx.StaticText(self._header, label=_('Loading...'))
+        titles.Add(self._title, 0)
+        titles.Add(self._subtitle, 0, wx.TOP, 2)
+        header_sizer.Add(titles, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 12)
+        header_sizer.AddStretchSpacer(1)
+
         if sys.platform != 'linux':
             # FIXME: This doesn't work properly on Linux/GTK because the help
             # window takes over focus from everything and has to be force quit.
-            self._filter_query = memquery.SearchBox(self,
+            self._filter_query = memquery.SearchBox(self._header,
                                                     style=wx.TE_PROCESS_ENTER)
+            self._filter_query.SetHint(_('Search channels...'))
+            self._filter_query.SetMinSize((280, -1))
             self._filter_query.Bind(wx.EVT_TEXT_ENTER, self._do_filter_query)
-            sizer.Add(self._filter_query, 0, wx.EXPAND | wx.ALL, border=5)
+            header_sizer.Add(self._filter_query, 0,
+                             wx.ALIGN_CENTER_VERTICAL | wx.TOP | wx.BOTTOM,
+                             12)
         else:
             self._filter_query = None
-        sizer.Add(self._grid, 1, wx.EXPAND)
+
+        self._library_btn = theme.PillButton(
+            self._header, _('Library'), kind='secondary',
+            tooltip=_('Show or hide the channel library'))
+        self._library_btn.Bind(wx.EVT_BUTTON,
+                               lambda e: self.show_library(
+                                   not self._library.IsShown()))
+        self._library_btn.Show(self.editable)
+        header_sizer.Add(self._library_btn, 0,
+                         wx.ALIGN_CENTER_VERTICAL | wx.LEFT, 12)
+
+        self._new_btn = theme.PillButton(
+            self._header, '+  ' + _('New channel'), kind='primary',
+            tooltip=_('Add a channel in the next free memory slot'))
+        self._new_btn.Bind(wx.EVT_BUTTON, lambda e: self.new_channel())
+        self._new_btn.Show(self.editable)
+        header_sizer.Add(self._new_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL,
+                         12)
+
+        sizer.Add(self._header, 0, wx.EXPAND)
+        self._header_line = wx.Panel(self, size=(-1, 1))
+        sizer.Add(self._header_line, 0, wx.EXPAND)
+        body = wx.BoxSizer(wx.HORIZONTAL)
+        body.Add(self._grid, 1, wx.EXPAND)
+        self._cards = memcards.ChirpMemCardsPanel(self, self)
+        self._cards.SetDropTarget(library.CardsDropTarget(self))
+        body.Add(self._cards, 1, wx.EXPAND)
+        self._library_line = wx.Panel(self, size=(1, -1))
+        body.Add(self._library_line, 0, wx.EXPAND)
+        self._library = library.ChirpLibraryPanel(self, self)
+        body.Add(self._library, 0, wx.EXPAND)
+        sizer.Add(body, 1, wx.EXPAND)
+        self._toast = Toast(self)
+        sizer.Add(self._toast, 0, wx.EXPAND)
+        self._toast.Hide()
         self.SetSizer(sizer)
+        self._apply_view()
+        self.show_library(self.editable and
+                          CONF.get_bool('show_library', 'memedit', True),
+                          save=False)
 
         self._fixed_font = wx.Font(pointSize=10,
                                    family=wx.FONTFAMILY_TELETYPE,
@@ -1091,6 +1203,393 @@ class ChirpMemEdit(common.ChirpEditor, common.ChirpSyncEditor):
     def is_sorted(self):
         return self._grid.GetSortingColumn() != wx.NOT_FOUND
 
+    themed = True
+
+    @property
+    def table_view(self):
+        return CONF.get_bool('view_grid', 'memedit', False)
+
+    def _apply_view(self):
+        """Show either the cards (default) or the table view"""
+        table = self.table_view
+        self._grid.Show(table)
+        self._cards.Show(not table)
+        self.Layout()
+        if not table:
+            self._cards.relayout()
+
+    def _set_table_view(self, event):
+        self._apply_view()
+
+    def show_library(self, show, save=True):
+        """Show or hide the channel library side panel"""
+        show = bool(show) and self.editable
+        self._library.Show(show)
+        self._library_line.Show(show)
+        if save:
+            CONF.set_bool('show_library', show, 'memedit')
+            # Keep the View menu checkmark in step with the panel
+            try:
+                ident = common.EditorMenuItem.ITEMS.get(
+                    '%s:_toggle_library' % ChirpMemEdit.__name__)
+                item = self.GetTopLevelParent().GetMenuBar().FindItemById(
+                    ident)
+                if item:
+                    item.Check(show)
+            except Exception:
+                pass
+        self.Layout()
+        if not self.table_view:
+            self._cards.relayout()
+
+    def _toggle_library(self, event):
+        self.show_library(CONF.get_bool('show_library', 'memedit', True),
+                          save=False)
+
+    def _find_free_rows(self, count):
+        """Find up to count empty, writable regular memory slots in order"""
+        rows = []
+        lower, upper = self._features.memory_bounds
+        for number in range(lower, upper + 1):
+            if len(rows) >= count:
+                break
+            try:
+                row = self.mem2row(number)
+            except (KeyError, IndexError):
+                continue
+            mem = self._memory_cache.get(row)
+            if mem is None or row in self._memory_errors:
+                continue
+            if mem.empty and 'empty' not in mem.immutable:
+                rows.append(row)
+        return rows
+
+    def _convert_for_slot(self, mem, number, srcrf, same_class, extra):
+        """Make a library channel fit this radio and one of its slots.
+
+        Returns (memory, made_rx_only, error).
+        """
+        mem = mem.dupe()
+        mem.immutable = []
+        mem.number = number
+        mem.extd_number = ''
+        mem = import_logic.import_mem(self._radio, srcrf, mem)
+        if not same_class:
+            mem.extra = []
+        # GMRS radios: anything that would transmit outside GMRS becomes
+        # receive-only, or is not saved at all
+        changed, err = library.make_rx_only(self._radio, mem,
+                                            mem.extra or extra)
+        if err:
+            return mem, False, err
+        _warns, errs = chirp_common.split_validation_msgs(
+            self._radio.validate_memory(chirp_common.FrozenMemory(mem)))
+        return mem, changed, '; '.join(errs) or None
+
+    def _report_problems(self, problems):
+        if not problems:
+            return
+        d = wx.MessageDialog(
+            self, _('Some channels could not be saved to this radio'),
+            _('Channel library'), wx.OK | wx.ICON_WARNING)
+        d.SetExtendedMessage('\n'.join(
+            ('%s: %s' % (name, err)) if name else err
+            for name, err in problems[:20]))
+        d.ShowModal()
+
+    def _finish_library_change(self, msg, rx_only, row):
+        wx.PostEvent(self, common.EditorChanged(self.GetId()))
+        if rx_only:
+            msg += ' ' + _('(%i set to receive-only: outside GMRS)') % rx_only
+        wx.PostEvent(self, common.StatusMessage(self.GetId(), message=msg))
+        action = self._undo_queue[0] if self._undo_queue else None
+        self._toast.show(msg, action)
+        wx.CallLater(400, self._select_new_card, row)
+
+    @common.error_proof()
+    def add_from_library(self, mems, srcrf, source_radio_id=None):
+        """Add channels (from the library or another radio) to free slots.
+
+        Channels are converted for this radio the same way a paste is
+        (power levels, name length, tones, etc) and validated; anything
+        the radio can't take is reported in one message at the end.
+        """
+        if not self.editable or self.busy:
+            return
+        mems = [m for m in mems if not m.empty]
+        if not mems:
+            return
+        rows = self._find_free_rows(len(mems))
+        if not rows:
+            wx.MessageBox(_('There are no free memory slots left on this '
+                            'radio.'), _('No free slots'), parent=self)
+            return
+
+        same_class = (source_radio_id ==
+                      directory.radio_class_id(self._radio.__class__))
+        problems = []
+        added = []
+        rx_only = 0
+        with self.undo_context(_('Add %i channels') % len(mems)):
+            for mem, row in zip(mems, rows):
+                label = mem.name or chirp_common.format_freq(mem.freq)
+                try:
+                    number = self.row2mem(row)
+                    mem, changed, err = self._convert_for_slot(
+                        mem, number, srcrf, same_class,
+                        self.synchronous_get_memory(number).extra)
+                    if err:
+                        problems.append((label, err))
+                        continue
+                    self.set_memory(mem)
+                    rx_only += bool(changed)
+                    added.append(row)
+                except Exception as e:
+                    LOG.warning('Library channel %s not added: %s',
+                                label, e)
+                    problems.append((label, str(e)))
+
+        if len(mems) > len(rows):
+            problems.append(
+                ('', _('Only %i free slots; %i channels were not added') % (
+                    len(rows), len(mems) - len(rows))))
+
+        if added:
+            first = self.row2mem(added[0])
+            last = self.row2mem(added[-1])
+            if first == last:
+                msg = _('Added 1 channel in slot %s') % first
+            else:
+                msg = _('Added %(n)i channels in slots %(a)s-%(b)s') % {
+                    'n': len(added), 'a': first, 'b': last}
+            self._finish_library_change(msg, rx_only, added[0])
+
+        self._report_problems(problems)
+
+    @common.error_proof()
+    def replace_from_library(self, rows, mems, srcrf, source_radio_id=None):
+        """Overwrite saved channels, in their slots, with library channels.
+
+        rows and mems are matched up in order. A channel that can't be used
+        on this radio leaves its slot exactly as it was.
+        """
+        if not self.editable or self.busy:
+            return
+        if not rows or len(rows) != len(mems):
+            return
+        same_class = (source_radio_id ==
+                      directory.radio_class_id(self._radio.__class__))
+        problems = []
+        ready = []
+        for row, mem in zip(rows, mems):
+            label = mem.name or chirp_common.format_freq(mem.freq)
+            try:
+                number = self.row2mem(row)
+                current = self.synchronous_get_memory(number)
+                # The old channel's transmit lock must not carry over
+                for setting in current.extra or []:
+                    if setting.get_name() in library.TX_OFF_NAMES:
+                        setting.value = False
+                new, changed, err = self._convert_for_slot(
+                    mem, number, srcrf, same_class, current.extra)
+                if err:
+                    problems.append((label, err))
+                    continue
+                ready.append((row, current, new, changed))
+            except Exception as e:
+                LOG.warning('Library channel %s not used: %s', label, e)
+                problems.append((label, str(e)))
+
+        if ready:
+            def describe(mem):
+                return (mem.name.strip() or
+                        library.service_info(mem.freq, mem.duplex)[0] or
+                        library.short_freq(mem.freq))
+
+            if len(ready) == 1:
+                _row, old, new, _changed = ready[0]
+                name = _('Replace channel %s') % new.number
+                msg = _('Slot %(n)s: replaced %(a)s with %(b)s') % {
+                    'n': new.number, 'a': describe(old), 'b': describe(new)}
+            else:
+                name = _('Replace %i channels') % len(ready)
+                msg = _('Replaced %i channels') % len(ready)
+            with self.undo_context(name):
+                for row, old, new, changed in ready:
+                    # Erase first so nothing from the old channel (such as
+                    # its transmit lock) is left behind in the slot
+                    if 'empty' not in old.immutable:
+                        self.erase_memory(new.number)
+                    self.set_memory(new)
+            self._finish_library_change(
+                msg, sum(bool(x[3]) for x in ready), ready[0][0])
+
+        self._report_problems(problems)
+
+    @common.error_proof()
+    def replace_row_dialog(self, row):
+        if not self.editable or self.busy:
+            return
+        with library.ReplaceChannelDialog(self, row) as d:
+            if d.ShowModal() != wx.ID_OK or d.chosen is None:
+                return
+            mem, browser = d.chosen, d.browser
+            args = ([mem], browser.features, browser.source_id)
+        self.replace_from_library([row], *args)
+
+    def selected_card_rows(self):
+        cards = getattr(self, '_cards', None)
+        if cards is None or self.table_view:
+            return []
+        return cards.selected_rows()
+
+    def slot_of(self, libmem):
+        """The slot already holding this library channel, or None"""
+        length = self._features.valid_name_length
+        want = (libmem.name or '').strip()[:length].strip().upper()
+        for mem in self._memory_cache.values():
+            if mem.empty or mem.freq != libmem.freq:
+                continue
+            name = (mem.name or '').strip().upper()
+            same_name = bool(want) and name == want
+            same_setup = (
+                libmem.duplex in ('+', '-') and
+                mem.duplex == libmem.duplex and
+                mem.offset == libmem.offset and
+                mem.tmode == libmem.tmode and
+                (libmem.tmode != 'Tone' or mem.rtone == libmem.rtone))
+            if same_name or same_setup:
+                return mem.extd_number or mem.number
+        return None
+
+    def apply_theme(self, pal):
+        """Called by theme.apply(); children are styled afterwards"""
+        self._pal = pal
+        self.SetBackgroundColour(pal['window'])
+        self._header.SetBackgroundColour(pal['surface'])
+        self._header_line.SetBackgroundColour(pal['border'])
+        self._library_line.SetBackgroundColour(pal['border'])
+        for label, color in ((self._title, 'text'),
+                             (self._subtitle, 'text_muted')):
+            label.SetBackgroundColour(pal['surface'])
+            label.SetForegroundColour(pal[color])
+        self._header.Refresh()
+        # Re-color cells that have per-cell colors (immutable fields)
+        theme._style_grid(self._grid, pal)
+        for row, memory in list(self._memory_cache.items()):
+            try:
+                self._color_row(row, memory)
+            except Exception:
+                pass
+        self._grid.ForceRefresh()
+
+    def _schedule_count_update(self):
+        if self._count_pending:
+            return
+        self._count_pending = True
+
+        def _do():
+            if not self:
+                return
+            self._count_pending = False
+            saved = sum(1 for m in self._memory_cache.values()
+                        if not m.empty)
+            lower, upper = self._features.memory_bounds
+            total = upper - lower + 1 + len(self._features.valid_special_chans)
+            self._subtitle.SetLabel(
+                _('%(saved)i saved channels of %(total)i slots') % {
+                    'saved': saved, 'total': total})
+            self._header.Layout()
+            # "In slot N" markers in the library follow the channels
+            self._library.refresh_marks()
+            self._library.update_buttons()
+
+        wx.CallAfter(_do)
+
+    def _find_free_row(self):
+        """Find the first empty, writable regular memory slot"""
+        lower, upper = self._features.memory_bounds
+        for number in range(lower, upper + 1):
+            try:
+                row = self.mem2row(number)
+            except (KeyError, IndexError):
+                continue
+            mem = self._memory_cache.get(row)
+            if mem is None or row in self._memory_errors:
+                continue
+            if mem.empty and 'empty' not in mem.immutable:
+                return row
+        return None
+
+    @common.error_proof()
+    def new_channel(self):
+        """Add a channel in the next free slot via the properties dialog"""
+        if not self.editable or self.busy:
+            return
+        row = self._find_free_row()
+        if row is None:
+            wx.MessageBox(_('There are no free memory slots left on this '
+                            'radio.'), _('No free slots'), parent=self)
+            return
+        number = self.row2mem(row)
+        memory = self.synchronous_get_memory(number)
+        # Empty slots often read back as "skip" (not in the scan list);
+        # a new channel should be scanned unless the user says otherwise.
+        if 'skip' not in memory.immutable:
+            memory.skip = ''
+        with ChirpMemPropDialog(self, [memory], new=True) as d:
+            if d.ShowModal() != wx.ID_OK:
+                return
+            memories = d.memories
+        if not memories:
+            # The user never set a frequency
+            return
+
+        for mem in memories:
+            # GMRS radios: anything that would transmit outside GMRS
+            # becomes receive-only, or is not saved at all
+            changed, err = library.make_rx_only(self._radio, mem, mem.extra)
+            if err:
+                wx.MessageBox(err, _('Channel not added'), parent=self)
+                return
+            if changed:
+                wx.MessageBox(
+                    _('%s MHz is outside GMRS, so this channel was set to '
+                      'receive-only.') % chirp_common.format_freq(mem.freq),
+                    _('Receive-only channel'), parent=self)
+
+        with self.undo_context(_('Add channel %s') % number):
+            for mem in memories:
+                # Pick a valid tuning step for the chosen frequency
+                self._set_memory_defaults(mem, 'tuning_step')
+                self.set_memory(mem)
+
+        wx.PostEvent(self, common.EditorChanged(self.GetId()))
+        wx.CallLater(400, self._select_new_card, row)
+
+    def _select_new_card(self, row):
+        if self:
+            self._cards.select_row(row)
+
+    def get_memory_for_row(self, row):
+        """Return the cached memory for a row, or None if not yet loaded"""
+        return self._memory_cache.get(row)
+
+    def cards_sync_selection(self, rows):
+        """Mirror card view selection onto the (hidden) grid.
+
+        This keeps row-based operations (copy, paste, delete, etc)
+        working identically in both views.
+        """
+        self._grid.ClearSelection()
+        for i, row in enumerate(rows):
+            self._grid.SelectRow(row, addToSelected=(i != 0))
+        if rows:
+            self._grid.SetGridCursor(rows[0], 0)
+        library_panel = getattr(self, '_library', None)
+        if library_panel:
+            library_panel.update_buttons()
+
     @common.error_proof()
     def _do_filter_query(self, event=None):
         if not self._filter_query:
@@ -1133,7 +1632,9 @@ class ChirpMemEdit(common.ChirpEditor, common.ChirpSyncEditor):
                 visible += 1
             else:
                 self._grid.HideRow(row)
+            self._cards.show_card(row, show)
         LOG.debug('Showing %i/%i rows', visible, num_rows)
+        self._cards.relayout()
         self._filter_query.help.Hide()
 
     def _keyboard_overrides(self, event):
@@ -1317,6 +1818,14 @@ class ChirpMemEdit(common.ChirpEditor, common.ChirpSyncEditor):
             cls, '_set_hide_empty', ('hide_empty', 'memedit'),
             _('Hide empty memories'))
 
+        library_item = common.EditorMenuItemToggle(
+            cls, '_toggle_library', ('show_library', 'memedit'),
+            _('Show channel library'))
+
+        table_view = common.EditorMenuItemToggle(
+            cls, '_set_table_view', ('view_grid', 'memedit'),
+            _('Show channels as a table'))
+
         use_txfreq = common.EditorMenuItemToggleStateless(
             cls, '_set_use_txfreq',
             _('Use TX Frequency Workflow'), id=TX_WORKFLOW_ID)
@@ -1330,6 +1839,8 @@ class ChirpMemEdit(common.ChirpEditor, common.ChirpSyncEditor):
                 move_dn,
                 ],
             common.EditorMenuItem.MENU_VIEW: [
+                table_view,
+                library_item,
                 expand_extra,
                 hide_empty,
                 use_txfreq,
@@ -1496,6 +2007,8 @@ class ChirpMemEdit(common.ChirpEditor, common.ChirpSyncEditor):
                                                           empty=True)
             self._grid.SetRowLabelValue(row, '!%s' % (
                 self._grid.GetRowLabelValue(row)))
+            self._cards.memory_updated(row, self._memory_cache[row])
+            self._schedule_count_update()
             return
 
         if not isinstance(memory.number, int):
@@ -1531,38 +2044,35 @@ class ChirpMemEdit(common.ChirpEditor, common.ChirpSyncEditor):
 
         self._memory_cache[row] = memory
 
-        try:
-            darkmode = wx.SystemSettings.GetAppearance().IsDark()
-        except AttributeError:
-            # Older wxPython doesn't have GetAppearance(), so just assume light
-            darkmode = False
-        if darkmode:
-            immutable_color = wx.SystemSettings.GetColour(
-                wx.SYS_COLOUR_GRAYTEXT)
-        else:
-            # This is a very light gray that looks good in light mode, but
-            # makes dark mode (light font) very hard to read.
-            immutable_color = (0xF5, 0xF5, 0xF5, 0xFF)
-
-        # Build a list of coldef names that are immutable extras for this
-        # memory
-        immutable_extras = ['extra.%s' % setting.get_name()
-                            for setting in memory.extra
-                            if not setting.value.get_mutable()]
         with wx.grid.GridUpdateLocker(self._grid):
             self.set_row_finished(row)
 
             for col, col_def in enumerate(self._col_defs):
                 self._grid.SetCellValue(row, col, col_def.render_value(memory))
-                immutable = (col_def.name in memory.immutable or
-                             col_def.name in immutable_extras)
-                self._grid.SetReadOnly(row, col,
-                                       immutable or not self.editable)
-                if immutable:
-                    color = immutable_color
-                else:
-                    color = self._default_cell_bg_color
-                self._grid.SetCellBackgroundColour(row, col, color)
+            self._color_row(row, memory)
+
+        self._cards.memory_updated(row, memory)
+        self._schedule_count_update()
+
+    def _color_row(self, row, memory):
+        """Set read-only state and theme colors for a grid row"""
+        # Build a list of coldef names that are immutable extras for this
+        # memory
+        immutable_extras = ['extra.%s' % setting.get_name()
+                            for setting in memory.extra
+                            if not setting.value.get_mutable()]
+        for col, col_def in enumerate(self._col_defs):
+            immutable = (col_def.name in memory.immutable or
+                         col_def.name in immutable_extras)
+            self._grid.SetReadOnly(row, col, immutable or not self.editable)
+            if immutable:
+                color = self._pal['surface_alt']
+            else:
+                color = self._pal['surface']
+            self._grid.SetCellBackgroundColour(row, col, color)
+            self._grid.SetCellTextColour(
+                row, col,
+                self._pal['text_muted'] if immutable else self._pal['text'])
 
     def synchronous_get_memory(self, number):
         """SYNCHRONOUSLY Get memory with extra properties
@@ -2840,13 +3350,29 @@ class DVMemoryAsSettings(settings.RadioSettingGroup):
 
 
 class ChirpMemPropDialog(wx.Dialog):
-    def __init__(self, memedit, memories, *a, **k):
-        if len(memories) == 1:
-            title = _('Edit details for memory %i') % memories[0].number
+    def __init__(self, memedit, memories, *a, new=False, **k):
+        if new:
+            title = _('New channel %s') % memories[0].number
+            heading = title
+            subheading = _('Enter a frequency to save this channel')
+        elif len(memories) == 1:
+            mem = memories[0]
+            title = _('Edit details for memory %s') % mem.number
+            heading = _('Channel %s') % (mem.extd_number or mem.number)
+            parts = []
+            if not mem.empty:
+                parts.append('%s MHz' % memcards.format_card_freq(mem.freq))
+            if mem.name and mem.name.strip():
+                parts.append(mem.name.strip())
+            subheading = '  ·  '.join(parts)
         else:
             title = _('Edit details for %i memories') % len(memories)
+            heading = title
+            subheading = _('Changes apply to every selected channel')
 
+        k.setdefault('style', wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
         super().__init__(memedit, *a, title=title, **k)
+        pal = theme.palette()
 
         self._memories = [mem.dupe() for mem in memories]
         self._col_defs = list(memedit._col_defs)
@@ -2860,11 +3386,25 @@ class ChirpMemPropDialog(wx.Dialog):
                 break
         self.default_memory = memory
 
-        self._tabs = wx.Notebook(self)
-
         vbox = wx.BoxSizer(wx.VERTICAL)
         self.SetSizer(vbox)
-        vbox.Add(self._tabs, 1, wx.EXPAND)
+
+        header = wx.Panel(self)
+        header.SetBackgroundColour(pal['surface'])
+        hbox = wx.BoxSizer(wx.VERTICAL)
+        header.SetSizer(hbox)
+        heading_text = wx.StaticText(header, label=heading)
+        heading_text.SetFont(theme.ui_font(self, delta=4, bold=True))
+        hbox.Add(heading_text, 0, wx.LEFT | wx.RIGHT | wx.TOP, 16)
+        sub_text = wx.StaticText(header, label=subheading or ' ')
+        hbox.AddSpacer(4)
+        hbox.Add(sub_text, 0, wx.LEFT | wx.RIGHT, 16)
+        hbox.AddSpacer(14)
+        vbox.Add(header, 0, wx.EXPAND)
+        self._sub_text = sub_text
+
+        self._tabs = wx.Notebook(self)
+        vbox.Add(self._tabs, 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, 10)
 
         self._pg = wx.propgrid.PropertyGrid(self._tabs,
                                             style=wx.propgrid.PG_BOLD_MODIFIED)
@@ -2910,15 +3450,20 @@ class ChirpMemPropDialog(wx.Dialog):
                 if coldef.name in memory.immutable:
                     editor.Enable(False)
 
-        bs = self.CreateButtonSizer(wx.OK | wx.CANCEL)
-
-        vbox.Add(bs, 0, wx.ALIGN_RIGHT | wx.ALL, border=10)
+        bs = theme.dialog_buttons(
+            self, _('Add channel') if new else _('Save'), _('Cancel'))
+        vbox.Add(bs, 0, wx.EXPAND | wx.ALL, border=12)
         self.Bind(wx.EVT_BUTTON, self._button)
 
         # OK button is disabled until something is changed
         self.FindWindowById(wx.ID_OK).Enable(False)
 
-        self.SetMinSize((400, 400))
+        theme.apply(self)
+        header.SetBackgroundColour(pal['surface'])
+        heading_text.SetForegroundColour(pal['text'])
+        sub_text.SetForegroundColour(pal['text_muted'])
+
+        self.SetMinSize((460, 480))
         self.Fit()
         self.Center()
         wx.CallAfter(self._pg.FitColumns)

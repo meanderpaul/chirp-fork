@@ -15,6 +15,7 @@
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 import logging
+import time
 
 from chirp.drivers import baofeng_common as bfc
 from chirp import chirp_common, directory, memmap, bandplan_na
@@ -108,7 +109,34 @@ def _sendmagic(radio, magic, response_len):
     return bfc._rawrecv(radio, response_len)
 
 
+def _reset_pipe(pipe):
+    """Cycle the serial port to clear any radio lockout state.
+
+    These radios stop responding entirely after they see an ident
+    magic for a different model, and only start listening again after
+    the port is re-opened (which toggles DTR/RTS).
+    """
+    try:
+        pipe.close()
+        time.sleep(0.1)
+        pipe.open()
+        # Give the radio time to notice the DTR/RTS toggle and start
+        # listening again before we send anything. Empirically 0.5s is
+        # not always enough; 1.0s is reliable.
+        time.sleep(1.0)
+    except Exception as e:
+        LOG.debug('Failed to cycle serial port: %s', e)
+
+
 def _do_ident(radio):
+    if getattr(radio.pipe, '_chirp_uv17pro_ready', False):
+        # detect_from_serial() already completed the programming-mode
+        # handshake on this connection. The radio will not accept a
+        # second ident magic, so skip straight to the transfers.
+        radio.pipe._chirp_uv17pro_ready = False
+        LOG.debug('Skipping ident; already in program mode from detection')
+        return True
+
     saw_data = False
     for ident in radio._idents:
         # Flush input buffer
@@ -244,6 +272,85 @@ class UV17Pro(bfc.BaofengCommonHT):
     _fileid = []
     _idents = [MSTRING_UV17L]
     _fingerprint = b"\x06"
+
+    @classmethod
+    def _family_ident_groups(cls):
+        """Map each unique ident magic to its base-most registered class"""
+        groups = {}
+        for rclass in directory.DRV_TO_RADIO.values():
+            if not issubclass(rclass, UV17Pro):
+                continue
+            ident = rclass._idents[0]
+            current = groups.get(ident)
+            if current is None or issubclass(current, rclass):
+                groups[ident] = rclass
+        return groups
+
+    @classmethod
+    def detect_from_serial(cls, pipe):
+        """Identify a UV17Pro-family radio by probing ident magics.
+
+        These radios only answer the ident magic for their own model
+        and stop listening entirely after receiving any other model's
+        magic (until the serial port is cycled), so we probe one ident
+        per port cycle. Sibling models that share an ident magic cannot
+        be told apart; in that case we return the base-most class for
+        the group, unless the class detection was requested with is
+        itself part of the group (i.e. the user's explicit selection).
+
+        Once a radio acknowledges its ident it will not tolerate a
+        second one on the same connection, so we complete the
+        programming-mode handshake here and mark the pipe so that the
+        following clone operation skips _do_ident().
+        """
+        groups = cls._family_ident_groups()
+        # Probe our own ident first: in the manual download flow this is
+        # the model the user selected, which makes the common case fast
+        ident_order = sorted(groups.items(),
+                             key=lambda kv: kv[0] != cls._idents[0])
+        radio = cls(pipe)
+        saw_data = False
+        for attempt in range(2):
+            if attempt:
+                # The radio may have been mid-lockout from a previous
+                # handshake; give it time to recover and try again
+                LOG.debug('Detection got unexpected data; retrying')
+                time.sleep(3)
+            for ident, rclass in ident_order:
+                # Cycle the port to clear any lockout from previous
+                # (wrong) idents, from this loop or another driver
+                _reset_pipe(pipe)
+                bfc._clean_buffer(radio)
+                LOG.debug('Detection probing ident %r for %s', ident, rclass)
+                try:
+                    ack = _sendmagic(radio, ident,
+                                     len(rclass._fingerprint))
+                except errors.RadioError:
+                    continue
+                if not ack.startswith(rclass._fingerprint):
+                    LOG.debug('Unexpected ident response %r', ack)
+                    saw_data = True
+                    continue
+
+                if issubclass(cls, rclass):
+                    # The class we were asked to detect for is a member
+                    # of the matched group (typically the user's manual
+                    # model selection), so honor it
+                    result = cls
+                else:
+                    result = rclass
+
+                # Complete the programming-mode handshake now; the
+                # radio will not accept another ident on this
+                # connection.
+                for magic, resplen in result._magics:
+                    _sendmagic(radio, magic, resplen)
+                pipe._chirp_uv17pro_ready = True
+                LOG.debug('Detected %s from ident %r', result, ident)
+                return result
+            if not saw_data:
+                break
+        raise errors.RadioNoResponse()
     _magics = [(b"\x46", 16),
                (b"\x4d", 15),
                (b"\x53\x45\x4E\x44\x21\x05\x0D\x01\x01\x01\x04\x11\x08\x05" +

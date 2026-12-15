@@ -53,6 +53,7 @@ from chirp.wxui import radiothread
 from chirp.wxui import report
 from chirp.wxui import serialtrace
 from chirp.wxui import settingsedit
+from chirp.wxui import theme
 from chirp import CHIRP_VERSION
 
 EditorSetChanged, EVT_EDITORSET_CHANGED = wx.lib.newevent.NewCommandEvent()
@@ -378,30 +379,101 @@ class ChirpLiveEditorSet(ChirpEditorSet):
 
 
 class ChirpWelcomePanel(wx.Panel):
-    """Fake "editorset" that just displays the welcome image."""
+    """Fake "editorset" that shows the welcome screen.
+
+    Custom-painted so it follows the light/dark theme, with buttons for
+    the two common ways to start.
+    """
+    themed = True
 
     def __init__(self, *a, **k):
         super(ChirpWelcomePanel, self).__init__(*a, **k)
+        self.SetBackgroundStyle(wx.BG_STYLE_PAINT)
+        self._pal = theme.palette()
 
-        vbox = wx.BoxSizer(wx.VERTICAL)
-        self.SetSizer(vbox)
+        with resources.as_file(
+                resources.files('chirp.share').joinpath('chirp.png')) as p:
+            img = wx.Image(str(p))
+        if img.IsOk():
+            img = img.Scale(112, 112, wx.IMAGE_QUALITY_HIGH)
+            self._logo = wx.Bitmap(img)
+        else:
+            self._logo = None
 
-        # Search for welcome_screen_en_US, welcome_screen_en, welcome_screen
-        locale = wx.App.Get()._lc.GetCanonicalName()
-        locale_base_path = resources.files('chirp.share')
-        welcome_file = locale_base_path.joinpath(
-            'welcome_screen_%s.png' % locale)
-        if not os.path.exists(welcome_file):
-            welcome_file = locale_base_path.joinpath(
-                'welcome_screen_%s.png' % locale[0:2])
-        if not os.path.exists(welcome_file):
-            welcome_file = locale_base_path.joinpath('welcome_screen.png')
+        self._title_font = theme.ui_font(self, delta=14, bold=True)
+        self._sub_font = theme.ui_font(self, delta=2)
+        self._hint_font = theme.ui_font(self)
 
-        with resources.as_file(welcome_file) as welcome:
-            bmp = wx.Bitmap(str(welcome))
-        width, height = self.GetSize()
-        img = wx.StaticBitmap(self, wx.ID_ANY, bmp)
-        vbox.Add(img, 1, flag=wx.EXPAND)
+        self._download = theme.PillButton(
+            self, _('Download from radio'), kind='primary', padding=(22, 10))
+        self._open = theme.PillButton(
+            self, _('Open a file'), kind='secondary', padding=(22, 10))
+        self._download.Bind(wx.EVT_BUTTON, self._do_download)
+        self._open.Bind(wx.EVT_BUTTON, self._do_open)
+
+        self.Bind(wx.EVT_PAINT, self._on_paint)
+        self.Bind(wx.EVT_SIZE, self._on_size)
+
+    def apply_theme(self, pal):
+        self._pal = pal
+        self.SetBackgroundColour(pal['window'])
+        self.Refresh()
+
+    def _main(self):
+        return self.GetTopLevelParent()
+
+    def _do_download(self, event):
+        self._main()._menu_download(event)
+
+    def _do_open(self, event):
+        self._main()._menu_open(event)
+
+    def _layout(self):
+        w, h = self.GetClientSize()
+        block_h = 112 + 24 + 60 + 34 + 32 + 50
+        top = max(20, (h - block_h) // 2)
+        bw1, bh = self._download.GetSize()
+        bw2, _bh = self._open.GetSize()
+        total = bw1 + 12 + bw2
+        y = top + 112 + 24 + 60 + 34 + 32
+        self._download.SetPosition(((w - total) // 2, y))
+        self._open.SetPosition(((w - total) // 2 + bw1 + 12, y))
+        return top
+
+    def _on_size(self, event):
+        self._layout()
+        self.Refresh()
+        event.Skip()
+
+    def _on_paint(self, event):
+        pal = self._pal
+        dc = wx.AutoBufferedPaintDC(self)
+        dc.SetBackground(wx.Brush(pal['window']))
+        dc.Clear()
+        gc = wx.GraphicsContext.Create(dc)
+        w, h = self.GetClientSize()
+        top = self._layout()
+
+        if self._logo:
+            gc.DrawBitmap(self._logo, (w - 112) / 2, top, 112, 112)
+        y = top + 112 + 24
+
+        gc.SetFont(self._title_font, pal['text'])
+        title = _('Welcome to CHIRP')
+        tw, th = gc.GetTextExtent(title)
+        gc.DrawText(title, (w - tw) / 2, y)
+        y += 60
+
+        gc.SetFont(self._sub_font, pal['text_muted'])
+        sub = _('Program your radio: download it, edit channels, '
+                'upload it back.')
+        sw, sh = gc.GetTextExtent(sub)
+        gc.DrawText(sub, (w - sw) / 2, y)
+
+        gc.SetFont(self._hint_font, pal['text_muted'])
+        hint = _('Tip: View > Theme switches between light and dark.')
+        hw, hh = gc.GetTextExtent(hint)
+        gc.DrawText(hint, (w - hw) / 2, y + 34 + 32 + 60)
 
     def close(self):
         pass
@@ -487,6 +559,7 @@ class ChirpMain(wx.Frame):
             self.add_tab_bm = wx.Bitmap(str(icon), wx.BITMAP_TYPE_ANY)
 
         self.add_tab_panel.Bind(wx.EVT_PAINT, self._paint_add_tab_panel)
+        theme.apply(self)
 
     def _paint_add_tab_panel(self, event):
         panel = event.GetEventObject()
@@ -609,6 +682,7 @@ class ChirpMain(wx.Frame):
         editorset.Bind(common.EVT_EDITOR_REFRESH,
                        lambda e: self._reload_editorset(e, editorset))
         self._update_editorset_title(editorset)
+        theme.apply(editorset)
         editorset.selected()
 
     def add_stock_menu(self):
@@ -853,6 +927,19 @@ class ChirpMain(wx.Frame):
                                 _('Language') + '...')
         self.Bind(wx.EVT_MENU, self._menu_language, lang_item)
         view_menu.Append(lang_item)
+
+        theme_menu = wx.Menu()
+        theme_labels = {'system': _('Match Windows'),
+                        'light': _('Light'),
+                        'dark': _('Dark')}
+        current_theme = theme.get_choice()
+        for choice in theme.THEMES:
+            item = theme_menu.AppendRadioItem(wx.ID_ANY,
+                                              theme_labels[choice])
+            item.Check(choice == current_theme)
+            self.Bind(wx.EVT_MENU,
+                      lambda e, c=choice: self._menu_theme(c), item)
+        view_menu.AppendSubMenu(theme_menu, _('Theme'))
 
         radio_menu = wx.Menu()
 
@@ -1608,6 +1695,10 @@ class ChirpMain(wx.Frame):
         menuitem = event.GetEventObject().FindItemById(event.GetId())
         CONF.set_bool('font_large', menuitem.IsChecked(), 'state')
         self._update_font()
+
+    def _menu_theme(self, choice):
+        theme.set_choice(choice)
+        theme.apply_to_all_windows()
 
     def _menu_restore_tabs(self, event):
         menuitem = event.GetEventObject().FindItemById(event.GetId())

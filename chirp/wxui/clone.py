@@ -30,10 +30,12 @@ from chirp import chirp_common
 from chirp import directory
 from chirp.drivers import fake
 from chirp import errors
+from chirp.wxui import autodetect
 from chirp.wxui import config
 from chirp.wxui import common
 from chirp.wxui import developer
 from chirp.wxui import serialtrace
+from chirp.wxui import theme
 
 _ = wx.GetTranslation
 LOG = logging.getLogger(__name__)
@@ -41,6 +43,7 @@ CONF = config.get()
 HELPME = _('Help Me...')
 CUSTOM = _('Custom...')
 ID_RECENT = wx.NewId()
+ID_DETECT = wx.NewId()
 
 
 def is_prolific_warning(string):
@@ -313,14 +316,31 @@ CUSTOM_PORTS = []
 
 
 class ChirpCloneDialog(wx.Dialog):
+    HEADING = _('Communicate with radio')
+    SUBHEADING = ''
+    OK_LABEL = _('OK')
+
     def __init__(self, *a, **k):
         allow_detected_models = k.pop('allow_detected_models', False)
         super(ChirpCloneDialog, self).__init__(
             *a, title=_('Communicate with radio'), **k)
         self._clone_thread = None
-        grid = wx.FlexGridSizer(2, 5, 5)
+        self._detect_thread = None
+        pal = theme.palette()
+        grid = wx.FlexGridSizer(2, 10, 8)
         grid.AddGrowableCol(1)
-        bs = self.CreateButtonSizer(wx.OK | wx.CANCEL)
+        bs = theme.dialog_buttons(self, self.OK_LABEL, _('Cancel'))
+
+        header = wx.Panel(self)
+        header_box = wx.BoxSizer(wx.VERTICAL)
+        header.SetSizer(header_box)
+        heading = wx.StaticText(header, label=self.HEADING)
+        heading.SetFont(theme.ui_font(self, delta=4, bold=True))
+        header_box.Add(heading, 0, wx.LEFT | wx.RIGHT | wx.TOP, 18)
+        subheading = wx.StaticText(header, label=self.SUBHEADING or ' ')
+        header_box.AddSpacer(4)
+        header_box.Add(subheading, 0, wx.LEFT | wx.RIGHT, 18)
+        header_box.AddSpacer(16)
 
         if developer.developer_mode():
             for fakeserial in get_fakes().keys():
@@ -328,12 +348,14 @@ class ChirpCloneDialog(wx.Dialog):
                     CUSTOM_PORTS.append(fakeserial)
 
         def _add_grid(label, control):
-            grid.Add(wx.StaticText(self, label=label),
-                     proportion=1, border=10,
-                     flag=wx.ALIGN_CENTER | wx.RIGHT | wx.LEFT)
+            text = wx.StaticText(self, label=label)
+            text.SetFont(theme.ui_font(self, bold=True))
+            grid.Add(text,
+                     proportion=1, border=18,
+                     flag=wx.ALIGN_CENTER_VERTICAL | wx.LEFT)
             grid.Add(control,
-                     proportion=1, border=10,
-                     flag=wx.EXPAND | wx.RIGHT | wx.LEFT)
+                     proportion=1, border=18,
+                     flag=wx.EXPAND | wx.RIGHT)
 
         self._port = wx.Choice(self, choices=[])
         self._port.SetMaxSize((50, -1))
@@ -346,10 +368,19 @@ class ChirpCloneDialog(wx.Dialog):
         panel.SetSizer(hbox)
         self._vendor = wx.Choice(panel, choices=['Icom', 'Yaesu'])
         self.Bind(wx.EVT_CHOICE, self._selected_vendor, self._vendor)
-        self._recent = wx.Button(panel, ID_RECENT, label=_('Recent...'))
+        self._recent = theme.PillButton(panel, _('Recent...'),
+                                        kind='secondary', id=ID_RECENT,
+                                        padding=(12, 5))
         self._recent.Enable(bool(CONF.get('recent_models', 'state')))
-        hbox.Add(self._vendor, proportion=1, border=10, flag=wx.RIGHT)
-        hbox.Add(self._recent)
+        self._detect_btn = theme.PillButton(
+            panel, _('Detect'), kind='secondary', id=ID_DETECT,
+            padding=(12, 5),
+            tooltip=_('Scan serial ports for a connected radio'))
+        hbox.Add(self._vendor, proportion=1, border=10,
+                 flag=wx.RIGHT | wx.ALIGN_CENTER_VERTICAL)
+        hbox.Add(self._recent, flag=wx.ALIGN_CENTER_VERTICAL)
+        hbox.Add(self._detect_btn, border=8,
+                 flag=wx.LEFT | wx.ALIGN_CENTER_VERTICAL)
         _add_grid(_('Vendor'), panel)
 
         self._model_choices = []
@@ -362,9 +393,10 @@ class ChirpCloneDialog(wx.Dialog):
         self.Bind(wx.EVT_BUTTON, self._action)
 
         vbox = wx.BoxSizer(wx.VERTICAL)
+        vbox.Add(header, flag=wx.EXPAND)
         vbox.Add(grid, proportion=1,
                  flag=wx.TOP | wx.BOTTOM | wx.EXPAND,
-                 border=20)
+                 border=18)
         self.model_msg = wx.StaticText(
             self,
             label='',
@@ -382,10 +414,15 @@ class ChirpCloneDialog(wx.Dialog):
         vbox.Add(self.model_msg,
                  border=5, proportion=0,
                  flag=wx.EXPAND | wx.BOTTOM)
-        vbox.Add(wx.StaticLine(self), flag=wx.EXPAND | wx.ALL, border=5)
-        vbox.Add(bs, flag=wx.ALL, border=10)
+        vbox.Add(bs, flag=wx.EXPAND | wx.ALL, border=14)
         self.SetSizer(vbox)
         self.Center()
+        theme.apply(self)
+        header.SetBackgroundColour(pal['surface'])
+        heading.SetForegroundColour(pal['text'])
+        subheading.SetForegroundColour(pal['text_muted'])
+        subheading.SetBackgroundColour(pal['surface'])
+        heading.SetBackgroundColour(pal['surface'])
 
         self._vendors = collections.defaultdict(list)
         for rclass in directory.DRV_TO_RADIO.values():
@@ -410,7 +447,7 @@ class ChirpCloneDialog(wx.Dialog):
                         CONF.get('last_vendor', 'state'),
                         CONF.get('last_model', 'state'))
 
-        self.SetMinSize((400, 200))
+        self.SetMinSize((520, 280))
         self.Fit()
 
     def set_ports(self, system_ports=None, select=None):
@@ -544,11 +581,13 @@ class ChirpCloneDialog(wx.Dialog):
         self._vendor.Disable()
         self._model.Disable()
         self._recent.Disable()
+        self._detect_btn.Disable()
 
     def enable_model_select(self):
         self._vendor.Enable()
         self._model.Enable()
         self._recent.Enable()
+        self._detect_btn.Enable()
 
     def disable_running(self):
         self._port.Disable()
@@ -719,6 +758,13 @@ class ChirpCloneDialog(wx.Dialog):
     def _action(self, event):
         id = event.GetEventObject().GetId()
         if id == wx.ID_CANCEL:
+            if self._detect_thread and self._detect_thread.is_alive():
+                if not self._detect_thread.cancelled:
+                    # First cancel press stops the port scan but leaves the
+                    # dialog open; a second press falls through and closes.
+                    self._detect_thread.cancel()
+                    self.status_msg.SetLabel(_('Cancelling...'))
+                    return
             if self._clone_thread:
                 self._clone_thread.stop()
             self.EndModal(id)
@@ -731,6 +777,10 @@ class ChirpCloneDialog(wx.Dialog):
 
 
 class ChirpDownloadDialog(ChirpCloneDialog):
+    HEADING = _('Download from radio')
+    SUBHEADING = _('Read the channels and settings from your radio')
+    OK_LABEL = _('Download')
+
     def __init__(self, *a, **k):
         super().__init__(*a, **k)
         if (CONF.get_bool('always_start_recent', 'state') and
@@ -767,6 +817,9 @@ class ChirpDownloadDialog(ChirpCloneDialog):
         id = event.GetEventObject().GetId()
         if id == ID_RECENT:
             self._do_recent()
+            return
+        if id == ID_DETECT:
+            self._do_detect()
             return
 
         self._persist_choices()
@@ -840,6 +893,104 @@ class ChirpDownloadDialog(ChirpCloneDialog):
         self._clone_thread = CloneThread(self._radio, self, 'sync_in')
         self._clone_thread.start()
 
+    def _do_detect(self):
+        if self._detect_thread and self._detect_thread.is_alive():
+            return
+
+        if not CONF.get_bool('autodetect_accepted', 'state', False):
+            d = wx.RichMessageDialog(
+                self,
+                _('CHIRP will try to identify your radio by sending probe '
+                  'data to every serial port on this system. Make sure your '
+                  'radio is connected, powered on, and (if applicable) in '
+                  'clone/programming mode. Disconnect any other serial '
+                  'devices that should not receive probe data.\n\n'
+                  'Note that only some radio models support automatic '
+                  'detection; if yours is not found, select the vendor and '
+                  'model manually.'),
+                _('Auto-detect radio'),
+                wx.OK | wx.CANCEL | wx.OK_DEFAULT)
+            d.ShowCheckBox(_('Do not show this again'))
+            r = d.ShowModal()
+            if d.IsCheckBoxChecked():
+                CONF.set_bool('autodetect_accepted', True, 'state')
+            if r != wx.ID_OK:
+                return
+
+        ports = [device for device, name in self.ports]
+        if not ports:
+            wx.MessageBox(_('No serial ports available to scan.'),
+                          _('Auto-detect radio'), parent=self)
+            return
+
+        self.disable_model_select()
+        self.disable_running()
+
+        def status_cb(msg, cur, max):
+            def _update():
+                if not self:
+                    return
+                self.gauge.SetRange(max)
+                self.gauge.SetValue(min(cur, max))
+                self.status_msg.SetLabel(msg)
+            wx.CallAfter(_update)
+
+        def done_cb(result):
+            wx.CallAfter(self._detect_done, result)
+
+        self._detect_thread = autodetect.AutoDetectThread(
+            ports, open_serial, status_cb, done_cb)
+        self._detect_thread.start()
+
+    def _detect_done(self, result):
+        if not self:
+            # Dialog was closed while the scan was finishing
+            return
+        cancelled = self._detect_thread and self._detect_thread.cancelled
+        self._detect_thread = None
+        self.enable_model_select()
+        self.enable_running()
+        self.gauge.SetValue(0)
+
+        if cancelled:
+            self.status_msg.SetLabel(_('Auto-detection cancelled'))
+            return
+
+        if not result:
+            self.status_msg.SetLabel(_('No radio detected'))
+            wx.MessageBox(
+                _('No radio was detected. Note that automatic detection is '
+                  'only supported by some radio models. Make sure the radio '
+                  'is connected and powered on, or select the vendor and '
+                  'model manually.'),
+                _('Auto-detect radio'), parent=self)
+            return
+
+        port, manager, detected = result
+        # Prefer selecting the detected model directly if it is offered in
+        # the model list; hidden variants are selected via their manager
+        if getattr(detected, '_DETECTED_BY', None):
+            select = detected._DETECTED_BY
+        else:
+            select = detected
+        try:
+            self.select_vendor_model(select.VENDOR, model_value(select))
+        except ValueError:
+            LOG.error('Detected class %s is not selectable; using %s',
+                      detected, manager)
+            try:
+                self.select_vendor_model(manager.VENDOR, model_value(manager))
+            except ValueError:
+                LOG.error('Manager class %s is not selectable either',
+                          manager)
+        # After the model selection, since that may recall a remembered port
+        self.set_selected_port(port)
+        self._persist_choices()
+        self.status_msg.SetLabel(_('Radio detected'))
+        self.model_msg.SetLabel(_('Detected: %s') % (
+            '%s %s %s' % (detected.VENDOR, detected.MODEL,
+                          detected.VARIANT)).strip())
+
     def _persist_choices(self):
         # On download, persist the selections from the actual UI boxes
         CONF.set('last_vendor', self._vendor.GetStringSelection(), 'state')
@@ -861,10 +1012,17 @@ class ChirpDownloadDialog(ChirpCloneDialog):
 
 
 class ChirpUploadDialog(ChirpCloneDialog):
+    HEADING = _('Upload to radio')
+    SUBHEADING = _('Write these channels and settings to your radio')
+    OK_LABEL = _('Upload')
+
     def __init__(self, radio, *a, **k):
         super(ChirpUploadDialog, self).__init__(*a, allow_detected_models=True,
                                                 **k)
         self._radio = radio
+
+        # Auto-detection only makes sense when downloading
+        self._detect_btn.Hide()
 
         self.select_vendor_model(self._radio.VENDOR, model_value(self._radio))
         self.disable_model_select()
